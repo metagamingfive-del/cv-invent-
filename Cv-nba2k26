@@ -1,0 +1,250 @@
+"""
+NBA 2K26 Advanced Computer Vision Shot Detector
+Uses template matching and motion tracking for better detection
+"""
+
+import cv2
+import numpy as np
+import mss
+import time
+import keyboard
+from threading import Thread
+from collections import deque
+
+class AdvancedShotDetector:
+    def __init__(self):
+        self.enabled = False
+        self.monitor_region = None
+        self.meter_template = None
+        
+        # Advanced CV settings
+        self.green_hsv_lower = np.array([35, 80, 80])
+        self.green_hsv_upper = np.array([85, 255, 255])
+        
+        # Tracking
+        self.green_history = deque(maxlen=10)  # Track last 10 frames
+        self.peak_green = 0
+        self.release_triggered = False
+        
+        # Config
+        self.shoot_key = 'x'
+        self.toggle_key = 'f1'
+        self.calibrate_key = 'f2'
+        
+        # Optimized thresholds
+        self.min_green_pixels = 150
+        self.green_increase_threshold = 100  # Pixels must increase by this much
+        self.scan_delay = 0.005  # 5ms - very fast
+        
+        # Smart release timing
+        self.anticipation_frames = 2  # Release N frames after peak detection
+        self.frame_buffer = deque(maxlen=5)
+        
+    def calibrate_region(self):
+        """Calibrate shot meter region"""
+        print("\n=== CALIBRATION MODE ===")
+        print("Select the shot meter area (make it TIGHT around the bar)")
+        print("Tip: Smaller region = faster detection\n")
+        
+        try:
+            with mss.mss() as sct:
+                monitor = sct.monitors[1]
+                screenshot = sct.grab(monitor)
+                img = np.array(screenshot)
+                img = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+            
+            roi = cv2.selectROI("Select Shot Meter - Press ENTER when done", img, False)
+            cv2.destroyAllWindows()
+            
+            if roi[2] > 0 and roi[3] > 0:
+                self.monitor_region = {
+                    "top": int(roi[1]),
+                    "left": int(roi[0]),
+                    "width": int(roi[2]),
+                    "height": int(roi[3])
+                }
+                print(f"✓ Region: {roi[2]}x{roi[3]} at ({roi[0]}, {roi[1]})")
+                print(f"  Area: {roi[2] * roi[3]} pixels\n")
+                return True
+            else:
+                print("✗ Calibration cancelled\n")
+                return False
+                
+        except Exception as e:
+            print(f"❌ Error: {e}\n")
+            return False
+    
+    def detect_green_advanced(self, frame):
+        """Advanced green detection with multiple checks"""
+        # Convert to HSV
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        
+        # Create green mask
+        mask = cv2.inRange(hsv, self.green_hsv_lower, self.green_hsv_upper)
+        
+        # Count pixels
+        green_pixels = cv2.countNonZero(mask)
+        
+        # Calculate green intensity (average brightness of green pixels)
+        if green_pixels > 0:
+            green_regions = cv2.bitwise_and(frame, frame, mask=mask)
+            avg_intensity = np.mean(green_regions[mask > 0])
+        else:
+            avg_intensity = 0
+        
+        return green_pixels, avg_intensity, mask
+    
+    def detect_green_peak(self):
+        """Detect if we've hit peak green (best release point)"""
+        if len(self.green_history) < 3:
+            return False
+        
+        # Get recent values
+        recent = list(self.green_history)[-3:]
+        
+        # Check if we're past the peak (green is decreasing)
+        if recent[1] > recent[0] and recent[1] > recent[2]:
+            return True
+        
+        # Check if green suddenly spiked
+        if recent[-1] > self.min_green_pixels:
+            if recent[-1] > recent[-2] + self.green_increase_threshold:
+                return True
+        
+        return False
+    
+    def should_release(self, green_pixels, intensity):
+        """Smart decision: should we release now?"""
+        # Add to history
+        self.green_history.append(green_pixels)
+        
+        # Not enough green yet
+        if green_pixels < self.min_green_pixels:
+            return False
+        
+        # Check for peak
+        if self.detect_green_peak():
+            return True
+        
+        # Emergency release if green is very high
+        if green_pixels > self.min_green_pixels * 3:
+            return True
+        
+        return False
+    
+    def scan_loop(self):
+        """Main scanning loop with advanced CV"""
+        print("✓ Advanced CV Scanner started!\n")
+        print("This version tracks green patterns for better timing.\n")
+        
+        with mss.mss() as sct:
+            while True:
+                try:
+                    if not self.enabled:
+                        time.sleep(0.1)
+                        self.release_triggered = False
+                        self.green_history.clear()
+                        continue
+                    
+                    if self.monitor_region is None:
+                        time.sleep(0.5)
+                        continue
+                    
+                    # Capture frame
+                    screenshot = sct.grab(self.monitor_region)
+                    frame = np.array(screenshot)
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                    
+                    # Detect green
+                    green_pixels, intensity, mask = self.detect_green_advanced(frame)
+                    
+                    # Check if shoot key is held
+                    key_pressed = keyboard.is_pressed(self.shoot_key)
+                    
+                    # Debug output
+                    history_str = "→".join([str(x) for x in list(self.green_history)[-5:]])
+                    print(f"Green: {green_pixels:4d} | Intensity: {intensity:5.1f} | History: {history_str} | Key: {key_pressed}")
+                    
+                    # Decision logic
+                    if key_pressed and not self.release_triggered:
+                        if self.should_release(green_pixels, intensity):
+                            keyboard.release(self.shoot_key)
+                            print(f"\n🎯 RELEASED! Peak detected at {green_pixels} pixels\n")
+                            self.release_triggered = True
+                            self.green_history.clear()
+                            time.sleep(0.4)
+                    
+                    # Reset trigger when key released
+                    if not key_pressed:
+                        self.release_triggered = False
+                    
+                    time.sleep(self.scan_delay)
+                    
+                except KeyboardInterrupt:
+                    break
+                except Exception as e:
+                    print(f"❌ Error: {e}")
+                    time.sleep(0.5)
+    
+    def toggle_script(self):
+        self.enabled = not self.enabled
+        status = "ENABLED ✓" if self.enabled else "DISABLED ✗"
+        print(f"\n>>> Advanced CV {status} <<<\n")
+        if not self.enabled:
+            self.green_history.clear()
+            self.release_triggered = False
+    
+    def setup_hotkeys(self):
+        keyboard.add_hotkey(self.toggle_key, self.toggle_script)
+        keyboard.add_hotkey(self.calibrate_key, self.calibrate_region)
+        
+        print("Controls:")
+        print("  F1 - Enable/Disable")
+        print("  F2 - Calibrate")
+        print("  X  - Shoot (keyboard)\n")
+    
+    def run(self):
+        print("=" * 60)
+        print("NBA 2K26 ADVANCED CV SHOT DETECTOR")
+        print("=" * 60)
+        print()
+        print("Features:")
+        print("  • Green pattern tracking")
+        print("  • Peak detection algorithm")
+        print("  • Adaptive release timing")
+        print("  • Motion intensity analysis")
+        print()
+        
+        self.setup_hotkeys()
+        
+        print("Setup:")
+        print("1. Press F2 - Select shot meter (TIGHT crop)")
+        print("2. Press F1 - Enable detector")
+        print("3. Hold X and shoot - watch the pattern!\n")
+        
+        scanner_thread = Thread(target=self.scan_loop, daemon=True)
+        scanner_thread.start()
+        
+        print("Running... Press CTRL+C to exit.\n")
+        print("-" * 60)
+        print()
+        
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print("\n\nShutting down...")
+
+
+if __name__ == "__main__":
+    try:
+        import cv2
+        import mss
+        import keyboard
+    except ImportError:
+        print("Install required packages:")
+        print("pip install opencv-python mss keyboard numpy")
+        exit(1)
+    
+    detector = AdvancedShotDetector()
+    detector.run()
